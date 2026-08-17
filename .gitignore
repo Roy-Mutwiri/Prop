@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.next/
+.turbo/
+backend/.devdata/
+*.tsbuildinfo
+.env
+.env.local
+!.env.example
+coverage/

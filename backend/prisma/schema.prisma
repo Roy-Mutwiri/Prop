@@ -1,0 +1,898 @@
+// Aurum Funded — Prisma schema v1
+// PRINCIPLE #1: money is sacred. Every REAL-money field is Decimal (Postgres NUMERIC), never Float.
+// PRINCIPLE (honest architecture): SIMULATED account balances are game state (derived from sim
+// trades / snapshots), NOT ledger rows. Only real cash events (fees, refunds, payouts, commissions)
+// touch the double-entry ledger (journal_lines). A payout becomes a real liability only when APPROVED.
+// PRINCIPLE #2: rule sets are immutable + versioned + pinned to the account at purchase (see RuleSet;
+// a DB trigger blocks UPDATE/DELETE — prisma/sql/ruleset_immutability.sql).
+// See docs/OPERATIONS_NOTES.md (rules-engine spec) and CLAUDE.md.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────────── Identity & auth ──────────────────────────────
+
+enum UserRole {
+  CLIENT
+  SUPPORT
+  RISK
+  COMPLIANCE
+  PAYMENTS
+  ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  FROZEN
+  CLOSED
+}
+
+model User {
+  id           String     @id @default(cuid())
+  email        String     @unique
+  passwordHash String
+  role         UserRole   @default(CLIENT)
+  status       UserStatus @default(ACTIVE)
+  firstName    String?
+  lastName     String?
+  phone        String? // E.164, e.g. +2547XXXXXXXX (M-Pesa MSISDN)
+  country      String     @default("KE")
+
+  // 2FA (TOTP). Required for staff; optional for clients.
+  totpSecret    String?
+  totpEnabledAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  sessions       Session[]
+  kycProfile     KycProfile?
+  kycDocuments   KycDocument[]
+  simAccounts    TradingAccount[]
+  evalAccounts   EvalAccount[]
+  purchases      Purchase[]
+  payouts        Payout[]
+  certificates   Certificate[]
+  affiliate      Affiliate?
+  notifications  Notification[]
+  auditLogs      AuditLog[]       @relation("actor")
+
+  @@index([role])
+  @@map("users")
+}
+
+model Session {
+  id         String    @id @default(cuid())
+  userId     String
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique // sha-256 of the opaque session token stored in the cookie
+  userAgent  String?
+  ip         String?
+  createdAt  DateTime  @default(now())
+  lastSeenAt DateTime  @default(now())
+  expiresAt  DateTime
+  revokedAt  DateTime?
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+// ───────────────────────────── KYC (gate at first payout, not signup) ────────
+
+enum KycStatus {
+  NONE
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model KycProfile {
+  id          String    @id @default(cuid())
+  userId      String    @unique
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status      KycStatus @default(NONE)
+  legalName   String? // must match the payout destination name
+  dateOfBirth DateTime?
+  reviewedBy  String?
+  reviewedAt  DateTime?
+  reviewNote  String?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@map("kyc_profiles")
+}
+
+enum KycDocumentType {
+  ID_FRONT
+  ID_BACK
+  SELFIE
+  PROOF_OF_ADDRESS
+}
+
+model KycDocument {
+  id         String          @id @default(cuid())
+  userId     String
+  user       User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type       KycDocumentType
+  storageKey String // path OUTSIDE web root; served via short-lived signed URL
+  status     KycStatus       @default(PENDING)
+  reviewedBy String?
+  reviewedAt DateTime?
+  reviewNote String?
+  createdAt  DateTime        @default(now())
+
+  @@index([userId])
+  @@map("kyc_documents")
+}
+
+// ───────────────────────────── Instruments (FX + futures) ───────────────────
+
+enum InstrumentCategory {
+  FX_MAJOR
+  FX_MINOR
+  METAL
+  INDEX
+  CRYPTO
+  FUTURES
+}
+
+model Instrument {
+  id           String             @id @default(cuid())
+  symbol       String             @unique // e.g. EURUSD, XAUUSD, ES, MES
+  displayName  String
+  category     InstrumentCategory
+  digits       Int // price decimal places
+  contractSize Decimal            @db.Decimal(20, 4) // FX 100000, XAUUSD 100 (unused for futures)
+  pipSize      Decimal            @db.Decimal(20, 10)
+  pointSize    Decimal            @db.Decimal(20, 10)
+  minLot       Decimal            @db.Decimal(12, 4) @default(0.01)
+  maxLot       Decimal            @db.Decimal(12, 4) @default(100)
+  lotStep      Decimal            @db.Decimal(12, 4) @default(0.01)
+  leverageCap  Int                @default(100)
+  marginCurrency String           @default("USD")
+  quoteCurrency  String
+  baseCurrency   String
+  spreadMarkupPoints Int          @default(0)
+  swapLong     Decimal            @db.Decimal(12, 4) @default(0)
+  swapShort    Decimal            @db.Decimal(12, 4) @default(0)
+  tripleSwapDay Int               @default(3) // 3 = Wednesday
+  tradingHours Json? // sessions per weekday, GMT/ET
+
+  // ── Futures extension (null for FX/metals/indices/crypto) — brief §6.4 ──
+  tickSize          Decimal? @db.Decimal(20, 10) // e.g. ES 0.25
+  tickValue         Decimal? @db.Decimal(20, 10) // e.g. ES $12.50 (MES $1.25)
+  contractMultiplier Decimal? @db.Decimal(20, 6) // e.g. ES 50, MES 5
+  perContractMargin Decimal? @db.Decimal(20, 4) // firm-set intraday margin in $ (NOT leverage)
+  frontMonthSymbol  String? // continuous-contract mapping, e.g. ESZ25
+  microOfSymbol     String? // for micros: the mini it is 1/10 of (MES→ES)
+  sessionTz         String? // e.g. America/New_York (Globex)
+
+  enabled   Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  candles   Candle1m[]
+  orders    Order[]
+  positions Position[]
+  trades    Trade[]
+
+  @@index([category])
+  @@map("instruments")
+}
+
+model Candle1m {
+  id           String     @id @default(cuid())
+  instrumentId String
+  instrument   Instrument @relation(fields: [instrumentId], references: [id], onDelete: Cascade)
+  ts           DateTime
+  open         Decimal    @db.Decimal(20, 10)
+  high         Decimal    @db.Decimal(20, 10)
+  low          Decimal    @db.Decimal(20, 10)
+  close        Decimal    @db.Decimal(20, 10)
+  volume       Decimal    @db.Decimal(20, 4) @default(0)
+
+  @@unique([instrumentId, ts])
+  @@index([instrumentId, ts])
+  @@map("candles_1m")
+}
+
+// ───────────────────────────── Sim trading (game state, NOT ledger) ─────────
+// TradingAccount is the SIMULATED venue account behind an EvalAccount. Its balance/equity are
+// derived game state — never a ledger row. Order/Position/Trade are the sim engine's records (P2).
+
+enum AccountStatus {
+  ACTIVE
+  READONLY
+  CLOSED
+}
+
+model TradingAccount {
+  id              String        @id @default(cuid())
+  userId          String
+  user            User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  login           Int           @unique @default(autoincrement()) // human-facing sim account number
+  currency        String        @default("USD")
+  startingBalance Decimal       @db.Decimal(20, 4) @default(0) // the program's initial sim balance
+  balance         Decimal       @db.Decimal(20, 4) @default(0) // realized sim balance (game state)
+  leverage        Int           @default(100)
+  status          AccountStatus @default(ACTIVE)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  evalAccount EvalAccount?
+  orders      Order[]
+  positions   Position[]
+  trades      Trade[]
+  snapshots   DailySnapshot[]
+
+  @@index([userId])
+  @@map("trading_accounts")
+}
+
+enum OrderSide {
+  BUY
+  SELL
+}
+
+enum OrderKind {
+  MARKET
+  LIMIT
+  STOP
+}
+
+enum OrderStatus {
+  PENDING
+  FILLED
+  PARTIALLY_FILLED
+  CANCELLED
+  REJECTED
+  EXPIRED
+}
+
+model Order {
+  id             String         @id @default(cuid())
+  accountId      String
+  account        TradingAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  instrumentId   String
+  instrument     Instrument     @relation(fields: [instrumentId], references: [id])
+  side           OrderSide
+  kind           OrderKind
+  status         OrderStatus    @default(PENDING)
+  lots           Decimal        @db.Decimal(12, 4) // FX lots or futures contracts
+  price          Decimal?       @db.Decimal(20, 10)
+  filledPrice    Decimal?       @db.Decimal(20, 10)
+  stopLoss       Decimal?       @db.Decimal(20, 10)
+  takeProfit     Decimal?       @db.Decimal(20, 10)
+  slippagePoints Int?
+  reason         String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+  filledAt       DateTime?
+
+  trades Trade[]
+
+  @@index([accountId, status])
+  @@map("orders")
+}
+
+enum PositionStatus {
+  OPEN
+  CLOSED
+}
+
+model Position {
+  id           String         @id @default(cuid())
+  accountId    String
+  account      TradingAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  instrumentId String
+  instrument   Instrument     @relation(fields: [instrumentId], references: [id])
+  side         OrderSide
+  status       PositionStatus @default(OPEN)
+  lots         Decimal        @db.Decimal(12, 4)
+  openPrice    Decimal        @db.Decimal(20, 10)
+  closePrice   Decimal?       @db.Decimal(20, 10)
+  stopLoss     Decimal?       @db.Decimal(20, 10)
+  takeProfit   Decimal?       @db.Decimal(20, 10)
+  swapAccrued  Decimal        @db.Decimal(20, 10) @default(0)
+  realizedPnl  Decimal?       @db.Decimal(20, 10)
+  openedAt     DateTime       @default(now())
+  closedAt     DateTime?
+
+  trades Trade[]
+
+  @@index([accountId, status])
+  @@map("positions")
+}
+
+enum TradeKind {
+  OPEN
+  CLOSE
+  PARTIAL_CLOSE
+}
+
+model Trade {
+  id           String         @id @default(cuid())
+  accountId    String
+  account      TradingAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  instrumentId String
+  instrument   Instrument     @relation(fields: [instrumentId], references: [id])
+  orderId      String?
+  order        Order?         @relation(fields: [orderId], references: [id])
+  positionId   String?
+  position     Position?      @relation(fields: [positionId], references: [id])
+  kind         TradeKind
+  side         OrderSide
+  lots         Decimal        @db.Decimal(12, 4)
+  price        Decimal        @db.Decimal(20, 10)
+  commission   Decimal        @db.Decimal(20, 10) @default(0)
+  pnl          Decimal        @db.Decimal(20, 10) @default(0)
+  executedAt   DateTime       @default(now())
+
+  @@index([accountId, executedAt])
+  @@map("trades")
+}
+
+// ───────────────────────────── Programs & rule sets (honest-by-design core) ──
+
+enum AssetClass {
+  FX
+  FUTURES
+}
+
+enum EvaluationModel {
+  ONE_STEP
+  TWO_STEP
+  THREE_STEP
+  INSTANT
+}
+
+model Program {
+  id              String          @id @default(cuid())
+  slug            String          @unique // e.g. fx-2step-100k
+  name            String
+  assetClass      AssetClass
+  accountSize     Decimal         @db.Decimal(20, 4) // initial sim balance
+  currency        String          @default("USD")
+  model           EvaluationModel
+  priceMinor      Int // fee in minor units (cents) — real money
+  priceCurrency   String          @default("USD")
+  profitSplitPct  Int             @default(80) // trader's share on funded payouts
+  dayBoundaryTz   String          @default("America/New_York") // per-program daily-rule boundary tz
+  dayBoundaryTime String          @default("17:00") // HH:MM in dayBoundaryTz (FX "00:00", futures "17:00")
+  active          Boolean         @default(true)
+  sortOrder       Int             @default(0)
+  addonsJson      Json? // available paid add-ons (higher split, no-min-days, etc.)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  phases   ProgramPhase[]
+  ruleSets RuleSet[]
+  evalAccounts EvalAccount[]
+  purchases    Purchase[]
+
+  @@index([assetClass, active])
+  @@map("programs")
+}
+
+enum ProgramPhaseKind {
+  EVALUATION
+  FUNDED
+}
+
+model ProgramPhase {
+  id        String           @id @default(cuid())
+  programId String
+  program   Program          @relation(fields: [programId], references: [id], onDelete: Cascade)
+  index     Int // 0-based order
+  kind      ProgramPhaseKind
+  label     String // e.g. "Phase 1", "Phase 2", "Funded"
+
+  @@unique([programId, index])
+  @@map("program_phases")
+}
+
+// A RuleSet is IMMUTABLE + versioned. Changing rules creates a NEW version; existing eval accounts
+// keep the version pinned at purchase forever. A Postgres trigger blocks UPDATE/DELETE of any row
+// (prisma/sql/ruleset_immutability.sql). `rulesJson` is validated by the shared zod rule-set schema.
+model RuleSet {
+  id          String   @id @default(cuid())
+  programId   String
+  program     Program  @relation(fields: [programId], references: [id], onDelete: Cascade)
+  version     Int // 1-based, monotonically increasing per program
+  rulesJson   Json // typed rule document (see rules-engine/rule-set.schema.ts)
+  hash        String // sha-256 of the canonical rulesJson — integrity / pinning proof
+  publishedAt DateTime @default(now())
+
+  @@unique([programId, version])
+  @@index([programId])
+  @@map("rule_sets")
+}
+
+// ───────────────────────────── Eval accounts (lifecycle in P3) ───────────────
+
+enum EvalAccountStatus {
+  PURCHASED
+  PROVISIONING
+  ACTIVE
+  PHASE_PASSED
+  FUNDED_PROVISIONING
+  FUNDED_ACTIVE
+  PAYOUT_REQUESTED
+  BREACHED
+  EXPIRED
+  REFUNDED
+  CLOSED
+}
+
+enum PlatformKind {
+  INTERNAL // the Aurum Funded web terminal (sim venue)
+  MT5
+  CTRADER
+  MATCH_TRADER
+  TRADELOCKER
+  RITHMIC
+  TRADOVATE
+}
+
+model EvalAccount {
+  id             String            @id @default(cuid())
+  userId         String
+  user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  programId      String
+  program        Program           @relation(fields: [programId], references: [id])
+  // PINNED at purchase — the rule version this account is judged by, forever.
+  ruleSetVersion Int
+  phaseIndex     Int               @default(0)
+  status         EvalAccountStatus @default(PURCHASED)
+  platform       PlatformKind      @default(INTERNAL)
+
+  // Rule-engine running state (game state, updated by the evaluation loop + snapshot job).
+  watermark        Decimal @db.Decimal(20, 4) @default(0) // running peak for trailing DD
+  dayAnchorBalance Decimal @db.Decimal(20, 4) @default(0) // this day's start balance (daily-loss anchor)
+  dayAnchorEquity  Decimal @db.Decimal(20, 4) @default(0) // this day's start equity
+
+  // sim venue link (1:1)
+  simAccountId String?         @unique
+  simAccount   TradingAccount? @relation(fields: [simAccountId], references: [id])
+
+  // platform-handover credentials (encrypted at rest in later phases)
+  platformLogin    String?
+  platformPassword String?
+  platformServer   String?
+
+  purchaseId String?   @unique
+  purchase   Purchase? @relation(fields: [purchaseId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  events       EvalAccountEvent[]
+  snapshots    DailySnapshot[]
+  breaches     BreachRecord[]
+  phaseResults PhaseResult[]
+  payouts      Payout[]
+  certificates Certificate[]
+  fraudSignals FraudSignal[]
+
+  @@index([userId, status])
+  @@map("eval_accounts")
+}
+
+// State-machine timeline — every transition is an event with actor + reason (brief §6.1).
+model EvalAccountEvent {
+  id            String            @id @default(cuid())
+  evalAccountId String
+  evalAccount   EvalAccount       @relation(fields: [evalAccountId], references: [id], onDelete: Cascade)
+  fromStatus    EvalAccountStatus?
+  toStatus      EvalAccountStatus
+  actorId       String? // null = system
+  reason        String?
+  metadata      Json?
+  createdAt     DateTime          @default(now())
+
+  @@index([evalAccountId, createdAt])
+  @@map("eval_account_events")
+}
+
+// Per-account, per-day-boundary snapshot — the anchor for daily rules (P3 job populates it).
+model DailySnapshot {
+  id             String         @id @default(cuid())
+  evalAccountId  String
+  evalAccount    EvalAccount    @relation(fields: [evalAccountId], references: [id], onDelete: Cascade)
+  simAccountId   String
+  simAccount     TradingAccount @relation(fields: [simAccountId], references: [id], onDelete: Cascade)
+  boundaryDate   DateTime // the day-boundary instant (program tz)
+  balance        Decimal        @db.Decimal(20, 4)
+  equity         Decimal        @db.Decimal(20, 4)
+  watermark      Decimal        @db.Decimal(20, 4) // running peak (for trailing DD)
+  tradedToday    Boolean        @default(false)
+  createdAt      DateTime       @default(now())
+
+  @@unique([evalAccountId, boundaryDate])
+  @@index([evalAccountId, boundaryDate])
+  @@map("daily_snapshots")
+}
+
+// Immutable evidence of a rule breach — the anti-opaque guarantee (P3 writes these).
+model BreachRecord {
+  id            String      @id @default(cuid())
+  evalAccountId String
+  evalAccount   EvalAccount @relation(fields: [evalAccountId], references: [id], onDelete: Cascade)
+  ruleType      String // e.g. max_daily_loss, trailing_max_drawdown
+  threshold     Decimal     @db.Decimal(20, 4)
+  observedValue Decimal     @db.Decimal(20, 4)
+  equitySnapshot Decimal    @db.Decimal(20, 4)
+  openPositions Json // positions at breach time
+  evidence      Json // full rule params + computation for the trader to inspect
+  occurredAt    DateTime    @default(now())
+
+  @@index([evalAccountId, occurredAt])
+  @@map("breach_records")
+}
+
+enum PhaseResultOutcome {
+  PASSED
+  FAILED
+}
+
+model PhaseResult {
+  id            String             @id @default(cuid())
+  evalAccountId String
+  evalAccount   EvalAccount        @relation(fields: [evalAccountId], references: [id], onDelete: Cascade)
+  phaseIndex    Int
+  outcome       PhaseResultOutcome
+  detailsJson   Json // objective results (target, days, consistency) at decision time
+  decidedAt     DateTime           @default(now())
+
+  @@index([evalAccountId])
+  @@map("phase_results")
+}
+
+// ───────────────────────────── Real money: purchases, payouts ───────────────
+
+enum PaymentMethod {
+  MPESA
+  CARD
+  CRYPTO
+}
+
+enum PurchaseStatus {
+  INITIATED
+  PENDING
+  CONFIRMED
+  FAILED
+  CANCELLED
+  REFUNDED
+}
+
+model Purchase {
+  id            String         @id @default(cuid())
+  userId        String
+  user          User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  programId     String
+  program       Program        @relation(fields: [programId], references: [id])
+  method        PaymentMethod
+  status        PurchaseStatus @default(INITIATED)
+  amountMinor   Int // charged fee in minor units — real money
+  currency      String         @default("USD")
+  couponId      String?
+  coupon        Coupon?        @relation(fields: [couponId], references: [id])
+  affiliateRef  String? // affiliate code captured at checkout
+  discountMinor Int            @default(0)
+  providerRef   String?        @unique // PSP ref / M-Pesa CheckoutRequestID
+  receipt       String?        @unique // M-Pesa receipt / PSP receipt
+  rawEventId    String?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  evalAccount EvalAccount?
+  commissions AffiliateCommission[]
+
+  @@index([userId, status])
+  @@map("purchases")
+}
+
+enum PayoutStatus {
+  REQUESTED
+  KYC_REQUIRED
+  UNDER_REVIEW
+  APPROVED // compliance released (maker-checker) — becomes a real ledger liability here
+  PROCESSING
+  PAID
+  REJECTED
+}
+
+model Payout {
+  id            String        @id @default(cuid())
+  userId        String
+  user          User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  evalAccountId String
+  evalAccount   EvalAccount   @relation(fields: [evalAccountId], references: [id], onDelete: Cascade)
+  status        PayoutStatus  @default(REQUESTED)
+  method        PaymentMethod
+  // Computed from sim state at request time: net = balance − initial; payable = net × split.
+  netProfitMinor Int
+  splitPct       Int
+  payableMinor   Int
+  currency       String       @default("USD")
+  destination    String? // masked MSISDN / crypto address
+  requestedBy    String? // the trader
+  preparedBy     String? // maker (PAYMENTS)
+  approvedBy     String? // checker (COMPLIANCE) — must differ from preparedBy
+  processedBy    String? // executed the rail
+  providerRef    String?      @unique
+  rejectionNote  String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+
+  @@index([userId, status])
+  @@index([evalAccountId])
+  @@index([status])
+  @@map("payouts")
+}
+
+enum OverrideStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+// Dual-approval breach override. breach_records stay immutable evidence; an override adds a record +
+// a new lifecycle event, and needs two DISTINCT approvers (two-person integrity).
+model BreachOverride {
+  id              String         @id @default(cuid())
+  breachRecordId  String
+  evalAccountId   String
+  reason          String
+  firstApproverId String
+  secondApproverId String?
+  status          OverrideStatus @default(PENDING)
+  createdAt       DateTime       @default(now())
+  resolvedAt      DateTime?
+
+  @@index([status])
+  @@map("breach_overrides")
+}
+
+enum CertificateType {
+  PHASE_PASS
+  FUNDED
+  PAYOUT
+}
+
+model Certificate {
+  id            String          @id @default(cuid())
+  userId        String
+  user          User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  evalAccountId String?
+  evalAccount   EvalAccount?    @relation(fields: [evalAccountId], references: [id])
+  type          CertificateType
+  shareId       String          @unique @default(cuid()) // public share URL slug
+  detailsJson   Json
+  issuedAt      DateTime        @default(now())
+
+  @@index([userId])
+  @@map("certificates")
+}
+
+// ───────────────────────────── Coupons & affiliates ─────────────────────────
+
+enum CouponKind {
+  PERCENT
+  FIXED
+}
+
+model Coupon {
+  id          String     @id @default(cuid())
+  code        String     @unique
+  kind        CouponKind
+  value       Int // percent (0-100) or fixed minor units
+  active      Boolean    @default(true)
+  maxRedemptions Int?
+  redeemed    Int        @default(0)
+  startsAt    DateTime?
+  endsAt      DateTime?
+  createdAt   DateTime   @default(now())
+
+  purchases Purchase[]
+
+  @@map("coupons")
+}
+
+model Affiliate {
+  id             String   @id @default(cuid())
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  code           String   @unique
+  commissionPct  Int      @default(10)
+  cookieDays     Int      @default(30)
+  approved       Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  events      AffiliateEvent[]
+  commissions AffiliateCommission[]
+
+  @@map("affiliates")
+}
+
+model AffiliateEvent {
+  id          String    @id @default(cuid())
+  affiliateId String
+  affiliate   Affiliate @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+  kind        String // click, signup, purchase
+  ip          String?
+  metadata    Json?
+  createdAt   DateTime  @default(now())
+
+  @@index([affiliateId, createdAt])
+  @@map("affiliate_events")
+}
+
+enum CommissionStatus {
+  ACCRUED
+  PAYABLE
+  PAID
+  REVERSED
+}
+
+model AffiliateCommission {
+  id          String           @id @default(cuid())
+  affiliateId String
+  affiliate   Affiliate        @relation(fields: [affiliateId], references: [id], onDelete: Cascade)
+  purchaseId  String
+  purchase    Purchase         @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  amountMinor Int
+  currency    String           @default("USD")
+  status      CommissionStatus @default(ACCRUED)
+  createdAt   DateTime         @default(now())
+
+  @@index([affiliateId, status])
+  @@map("affiliate_commissions")
+}
+
+// ───────────────────────────── Double-entry ledger (REAL money only) ─────────
+// Balances are DERIVED by summing journal_lines. Entries are immutable; corrections are reversing
+// entries. Σdebits == Σcredits enforced in the write transaction + a nightly invariant job.
+
+enum LedgerAccountKind {
+  ASSET
+  LIABILITY
+  REVENUE
+  EQUITY
+  EXPENSE
+}
+
+model LedgerAccount {
+  id        String            @id @default(cuid())
+  code      String            @unique // e.g. revenue:challenge_fees, liability:trader_payout_payable
+  kind      LedgerAccountKind
+  currency  String            @default("USD")
+  userId    String? // set for per-client accounts
+  createdAt DateTime          @default(now())
+
+  lines JournalLine[]
+
+  @@index([userId])
+  @@map("ledger_accounts")
+}
+
+model JournalEntry {
+  id          String   @id @default(cuid())
+  reference   String? // external ref (M-Pesa receipt, payout id, purchase id...)
+  description String
+  reversalOf  String? // id of the entry this reverses
+  createdAt   DateTime @default(now())
+
+  lines JournalLine[]
+
+  @@index([reference])
+  @@map("journal_entries")
+}
+
+model JournalLine {
+  id        String        @id @default(cuid())
+  entryId   String
+  entry     JournalEntry  @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  accountId String
+  account   LedgerAccount @relation(fields: [accountId], references: [id])
+  debit     Decimal       @db.Decimal(30, 10) @default(0)
+  credit    Decimal       @db.Decimal(30, 10) @default(0)
+  currency  String        @default("USD")
+
+  @@index([accountId])
+  @@index([entryId])
+  @@map("journal_lines")
+}
+
+model PaymentEvent {
+  id             String    @id @default(cuid())
+  provider       String // mpesa, card, crypto
+  kind           String // stk_callback, c2b_confirmation, b2c_result
+  idempotencyKey String    @unique
+  payload        Json
+  processedAt    DateTime?
+  createdAt      DateTime  @default(now())
+
+  @@map("payment_events")
+}
+
+// ───────────────────────────── Fraud, leaderboard, audit, notifications ──────
+
+enum FraudSignalStatus {
+  OPEN
+  REVIEWING
+  DISMISSED
+  ACTIONED
+}
+
+model FraudSignal {
+  id            String            @id @default(cuid())
+  evalAccountId String?
+  evalAccount   EvalAccount?      @relation(fields: [evalAccountId], references: [id])
+  kind          String // multi_account_ip, inverse_trade_correlation, vpn_datacenter, purchase_velocity
+  score         Int               @default(0)
+  status        FraudSignalStatus @default(OPEN)
+  evidence      Json
+  reviewedBy    String?
+  reviewedAt    DateTime?
+  createdAt     DateTime          @default(now())
+
+  @@index([status, createdAt])
+  @@map("fraud_signals")
+}
+
+model LeaderboardEntry {
+  id           String   @id @default(cuid())
+  userId       String
+  displayName  String
+  country      String?
+  metricJson   Json // profit, payout, phase — computed from real data (or seeded demo, labelled)
+  isDemo       Boolean  @default(false) // seeded demo rows are flagged + labelled in-UI
+  period       String // e.g. 2026-08, all-time
+  rank         Int?
+  createdAt    DateTime @default(now())
+
+  @@index([period, rank])
+  @@map("leaderboard_entries")
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actor      User?    @relation("actor", fields: [actorId], references: [id])
+  action     String // e.g. auth.login, ruleset.publish, breach.override, payout.approve
+  targetType String?
+  targetId   String?
+  ip         String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
+  @@map("audit_logs")
+}
+
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+}
+
+model Notification {
+  id        String              @id @default(cuid())
+  userId    String
+  user      User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  channel   NotificationChannel @default(IN_APP)
+  title     String
+  body      String
+  readAt    DateTime?
+  createdAt DateTime            @default(now())
+
+  @@index([userId, readAt])
+  @@map("notifications")
+}
